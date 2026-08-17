@@ -1,6 +1,29 @@
+<div align="center">
+    <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.png">
+        <img alt="Alterion Logo" src="assets/logo-dark.png" width="400">
+    </picture>
+</div>
+
+<div align="center">
+
 # alterion-mpp-parser
 
-A reader for Microsoft Project `.mpp` files, written from the on-disk format.
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-2021-orange?style=flat&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Status](https://img.shields.io/badge/status-pre--release-yellow)](#status)
+
+_A reader for Microsoft Project `.mpp` files, written from the on-disk format. No Project install, no COM, no Java._
+
+</div>
+
+---
+
+## What it does
+
+Opens a `.mpp` and hands back a plain data model. The format is not documented by
+Microsoft, so this is written from the structure of the files themselves.
 
 ```rust
 let plan = alterion_mpp_parser::read("refit.mpp")?;
@@ -9,7 +32,18 @@ for task in plan.ordered_tasks() {
 }
 ```
 
-Apache-2.0.
+- **Tasks** with outline level, names, notes, start and finish, durations,
+  percent complete, constraints and deadlines.
+- **Dependencies** with their kind (FS, SS, FF, SF) and lag.
+- **Resources** and **assignments**.
+- **MPP14** (Project 2010 and later). Earlier generations are recognised and
+  named so a caller can suggest exporting XML instead.
+
+Everything degrades to "no value" rather than panicking on input it does not
+recognise: a plan that opens with some columns blank beats one that refuses to
+open at all.
+
+---
 
 ## How the format is laid out
 
@@ -39,14 +73,9 @@ of a minute. Password-protected files have their streams obfuscated with a
 single-byte XOR taken from the root properties; files needing a password to
 *read* are reported rather than guessed at.
 
-## What it reads
+---
 
-Tasks with their outline, names, notes, dates, durations, percent complete,
-constraints and deadlines; dependencies with kind and lag; resources; and
-assignments. Only MPP14 (Project 2010 and later) is read. Earlier generations
-are recognised and named, so a caller can tell the user to export XML instead.
-
-## Status, honestly
+## Status
 
 Validated against a real plan written by Project 2016: 242 tasks, 287
 dependencies, 7 resources and 181 assignments, with task order, identifiers,
@@ -84,10 +113,23 @@ Not yet done:
 Only one real file has been tested against so far, so files from Project 2010
 and 2013 in particular may still hold surprises. Contributions of test files
 are welcome.
+---
 
-## Licence
+## Contributing
 
-Apache-2.0. See [LICENSE](LICENSE).
+See [CONTRIBUTING.md](CONTRIBUTING.md). Open an issue before writing code.
+
+Test files are the most valuable contribution here. The format varies between
+releases and only a limited number of real plans have been tested against.
+
+## Security
+
+See [SECURITY.md](SECURITY.md). Report vulnerabilities privately, never in a
+public issue or merge request.
+
+## License
+
+[Apache-2.0](LICENSE).
 
 This is an independent implementation written from the format's structure. It is
 not derived from MPXJ or any LGPL codebase, and shares no code with them.
