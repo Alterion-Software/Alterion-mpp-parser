@@ -1,0 +1,14 @@
+[package]
+name = "alterion-mpp-parser"
+version = "0.1.0"
+edition = "2021"
+authors = ["Alterion Software"]
+license = "Apache-2.0"
+description = "Reader for Microsoft Project .mpp files, written from the on-disk format"
+repository = "https://gitlab.com/Alterion-Software/alterion-mpp-parser"
+keywords = ["mpp", "microsoft-project", "gantt", "parser", "project"]
+categories = ["parser-implementations"]
+
+[dependencies]
+cfb = "0.14.0"
+chrono = { version = "0.4", features = ["serde"] }
