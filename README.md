@@ -11,7 +11,7 @@
 # alterion-mpp-parser
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-2021-orange?style=flat&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-2024-orange?style=flat&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Status](https://img.shields.io/badge/status-pre--release-yellow)](#status)
 
 _A reader for Microsoft Project `.mpp` files, written from the on-disk format. No Project install, no COM, no Java._
