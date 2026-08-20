@@ -1,1 +1,4 @@
 /target
+
+# Kept locally for poking at real files, not part of the crate.
+/examples

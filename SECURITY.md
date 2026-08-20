@@ -12,7 +12,7 @@ If you discover a security vulnerability in `alterion-mpp-parser`, **please do n
 
 Report it privately by emailing:
 
-**security@alterion.dpdns.org**
+**chaceberry686@gmail.com**
 
 Please include:
 - A description of the vulnerability

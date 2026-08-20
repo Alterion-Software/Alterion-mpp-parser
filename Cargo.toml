@@ -8,7 +8,14 @@ description = "Reader for Microsoft Project .mpp files, written from the on-disk
 repository = "https://gitlab.com/Alterion-Software/alterion-mpp-parser"
 keywords = ["mpp", "microsoft-project", "gantt", "parser", "project"]
 categories = ["parser-implementations"]
+# The published crate is the library. Anything kept alongside it for looking at
+# real files by hand stays on the machine it is used from.
+exclude = ["examples", "PR_TEMPLATE.md"]
 
 [dependencies]
 cfb = "0.14.0"
 chrono = { version = "0.4", features = ["serde"] }
+
+[dev-dependencies]
+# The integration tests build whole compound files rather than shipping one.
+cfb = "0.14.0"

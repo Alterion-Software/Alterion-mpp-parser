@@ -137,6 +137,16 @@ impl<F: Read + Seek> Container<F> {
             .bytes(KEY_PASSWORD_HASH)
             .is_some_and(|h| h.iter().any(|b| *b != 0));
 
+        // Both halves are required, and the hash is the half that decides.
+        // A file with the flag set and a hash of nothing but zeroes is read as
+        // one where protection was turned on and then off again, leaving the
+        // flag behind with no secret under it, so it opens.
+        //
+        // This is a decision rather than a discovery. What Project does with
+        // such a file has not been established, and it is recorded here so
+        // that anybody who does establish it can see what was assumed. The
+        // stakes are small: the obfuscation is a single byte exclusive or, so
+        // nothing here is keeping a determined reader out of anything.
         if flag & FLAG_READ_PASSWORD != 0 && has_hash {
             return Err(MppError::PasswordProtected);
         }
@@ -181,24 +191,51 @@ impl<F: Read + Seek> Container<F> {
 
     /// The project's own properties table.
     /// The major version of Project that wrote the file, from the application
-    /// name in `CompObj` ("Microsoft Project 14.0" is 14).
+    /// name in `CompObj` ("Microsoft.Project 14.0" is 14).
     ///
-    /// Some record layouts moved between releases, so a reader that wants to
-    /// stay right on both sides of that change has to know which it is holding.
+    /// Some record layouts moved between releases of this same generation, so
+    /// a reader that wants to stay right on both sides of that change has to
+    /// know which release it is holding. The format string cannot answer it:
+    /// `MSProject.MPP14` covers Project 2010 and everything after it, so every
+    /// file this reader opens carries the same one. The application name is
+    /// the only thing left that distinguishes them.
+    ///
     /// When the name says nothing useful, 14 is the safe floor: it is the
-    /// oldest release that writes this generation.
+    /// oldest release that writes this generation, so a file that will not say
+    /// is read as the oldest layout rather than the newest.
     pub fn application_version(&self) -> u32 {
-        self.written_by
-            .split(|c: char| !c.is_ascii_digit())
-            .find(|part| !part.is_empty())
-            .and_then(|part| part.parse().ok())
-            .unwrap_or(14)
+        major_version_in(&self.written_by).unwrap_or(14)
     }
 
     pub fn project_props(&mut self) -> Result<crate::blocks::Props, MppError> {
         let bytes = self.stream("Props")?;
         Ok(crate::blocks::Props::parse(&bytes))
     }
+}
+
+/// The first number in an application name that could be a major version.
+///
+/// The name is a marketing string rather than a field, and it is read only for
+/// the number in it, so the number has to be recognised rather than assumed.
+/// Taking the first run of digits is wrong in both directions: a name branded
+/// with a year yields the year, and any digit that happens to sit before the
+/// version yields itself.
+///
+/// ```text
+///   "Microsoft.Project 16.0"          16     the version
+///   "Microsoft Office Project 2007"   2007   a year, not a version
+///   "Microsoft Project"               none   nothing to go on
+/// ```
+///
+/// So a run of digits is believed only when it could be a major version at
+/// all. Project's are small, and the bound is left far wider than any release
+/// needs so that a future one is read rather than thrown away, while still
+/// being narrow enough that no four digit year can pass through it.
+fn major_version_in(name: &str) -> Option<u32> {
+    name.split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u32>().ok())
+        .find(|value| (1..=99).contains(value))
 }
 
 /// Pull the application and format strings out of `\x01CompObj`.
@@ -260,6 +297,27 @@ fn read_comp_obj<F: Read + Seek>(file: &mut cfb::CompoundFile<F>) -> (String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_is_read_from_the_name_and_a_year_is_not() {
+        assert_eq!(major_version_in("Microsoft.Project 16.0"), Some(16));
+        assert_eq!(major_version_in("Microsoft.Project 14.0"), Some(14));
+        assert_eq!(major_version_in("Microsoft Project 4.0"), Some(4));
+
+        // The failure this exists to prevent: a branded year read as a
+        // version. Project 2007 is version 12, and 2007 is not a version at
+        // all, so the name has to yield nothing rather than yield a number.
+        assert_eq!(major_version_in("Microsoft Office Project 2007"), None);
+        assert_eq!(major_version_in("Microsoft Office Project 2003"), None);
+
+        // A name carrying both says the version, not the year, whichever
+        // comes first in it.
+        assert_eq!(major_version_in("Microsoft Office Project 2010 (14.0)"), Some(14));
+
+        // Nothing to go on at all, which is the commonest case in older files.
+        assert_eq!(major_version_in("Microsoft Project"), None);
+        assert_eq!(major_version_in(""), None);
+    }
 
     #[test]
     fn generations_are_recognised_by_their_format_string() {
