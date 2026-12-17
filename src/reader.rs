@@ -14,33 +14,25 @@
 use std::io::{Read, Seek};
 
 use crate::blocks::{
-    i32_at, u16_at, u32_at, utf16_at, FixedData, FixedMeta, Props, VarData, VarMeta,
+    f64_at, i32_at, u16_at, u32_at, utf16_at, FixedData, FixedMeta, FixedRow, Props, VarData,
+    VarMeta,
 };
 use crate::container::Container;
-use crate::model::{Booking, Constraint, LinkKind, Plan, Predecessor, Properties, Resource, Task};
+use crate::layout::{
+    self, prop, BOOKINGS, BOOKING_BASE, CALENDARS, DEPENDENCIES, EPOCH_YEAR, RESOURCES,
+    RESOURCE_BASE, TASKS, TASK_BASE,
+};
+use crate::model::{
+    Accrual, Baseline, Booking, Calendar, Constraint, CustomField, CustomKind, CustomValue,
+    Hyperlink, LinkKind, Plan, Predecessor, Properties, Resource, Task, BASELINE_COUNT,
+};
 use crate::MppError;
-
-/// Storages holding each table.
-const TASKS: &str = "TBkndTask";
-const RESOURCES: &str = "TBkndRsc";
-const BOOKINGS: &str = "TBkndAssn";
-/// Storage holding the dependencies between tasks.
-const DEPENDENCIES: &str = "TBkndCons";
 
 /// Properties keys holding each table's field map. Two are tried because the
 /// key moved between releases.
 const TASK_MAP_KEYS: [u32; 2] = [131_092, 50_331_668];
 const RESOURCE_MAP_KEYS: [u32; 2] = [131_093, 50_331_669];
 const BOOKING_MAP_KEYS: [u32; 2] = [131_095, 50_331_671];
-
-/// The upper half of a field's type word says which table it belongs to.
-const TASK_BASE: u32 = 0x0B40_0000;
-const RESOURCE_BASE: u32 = 0x0C40_0000;
-const BOOKING_BASE: u32 = 0x0F40_0000;
-
-/// Working minutes in a day, when the file does not say.
-/// Project counts days from the start of 1984.
-const EPOCH_YEAR: i32 = 1984;
 
 /// The value Project writes where there is no date.
 const NO_DATE: u16 = 0xFFFF;
@@ -80,6 +72,8 @@ enum Location {
 #[derive(Debug, Default, Clone)]
 struct FieldMap {
     fields: std::collections::HashMap<u16, Location>,
+    /// How many bytes each fixed field takes, where the map says.
+    widths: std::collections::HashMap<u16, usize>,
 }
 
 impl FieldMap {
@@ -96,6 +90,7 @@ impl FieldMap {
         };
 
         let mut fields = std::collections::HashMap::new();
+        let mut widths = std::collections::HashMap::new();
         // Fields are laid out across two fixed streams, one after the other.
         // The entries run in order, so an offset that goes backwards means the
         // list has moved on to the second stream.
@@ -107,6 +102,7 @@ impl FieldMap {
             let offset = u16_at(data, at + 4).unwrap_or(Self::NOT_FIXED);
             let type_word = u32_at(data, at + 12).unwrap_or(0);
             let category = u16_at(data, at + 20).unwrap_or(0);
+            let width = u16_at(data, at + 22).unwrap_or(0) as usize;
             at += Self::ENTRY;
 
             // Entries for other tables share the stream; skip them.
@@ -122,6 +118,7 @@ impl FieldMap {
                     block += 1;
                 }
                 previous = offset;
+                widths.insert(index, width);
                 Location::Fixed {
                     block: block.min(1),
                     offset: offset as usize,
@@ -135,7 +132,11 @@ impl FieldMap {
             fields.insert(index, location);
         }
 
-        FieldMap { fields }
+        FieldMap { fields, widths }
+    }
+
+    fn width(&self, index: u16) -> Option<usize> {
+        self.widths.get(&index).copied()
     }
 
     fn location(&self, index: u16) -> Option<Location> {
@@ -215,6 +216,10 @@ impl Table {
         i32_at(self.field(map, id, index)?, 0)
     }
 
+    fn units_field(&self, map: &FieldMap, id: u32, index: u16) -> Option<f64> {
+        units(map, index, self.field(map, id, index)?)
+    }
+
     fn u16_field(&self, map: &FieldMap, id: u32, index: u16) -> Option<u16> {
         u16_at(self.field(map, id, index)?, 0)
     }
@@ -226,6 +231,110 @@ impl Table {
     /// The first of several field indices that actually resolves.
     fn any_u16(&self, map: &FieldMap, id: u32, indices: &[u16]) -> Option<u16> {
         indices.iter().find_map(|index| self.u16_field(map, id, *index))
+    }
+
+    fn f64_field(&self, map: &FieldMap, id: u32, index: u16) -> Option<f64> {
+        f64_at(self.field(map, id, index)?, 0).filter(|v| v.is_finite())
+    }
+
+    /// Work, held as a float in thousandths of a minute.
+    fn work_field(&self, map: &FieldMap, id: u32, index: u16) -> Option<i64> {
+        self.f64_field(map, id, index).map(|v| (v / 1000.0).round() as i64)
+    }
+
+    /// Money, held as a float in hundredths.
+    fn money_field(&self, map: &FieldMap, id: u32, index: u16) -> Option<f64> {
+        self.f64_field(map, id, index).map(|v| v / 100.0)
+    }
+
+    /// A span, held in tenths of a minute.
+    fn span_field(&self, map: &FieldMap, id: u32, index: u16) -> Option<i64> {
+        self.i32_field(map, id, index).map(|v| v as i64 / 10)
+    }
+
+    fn text_field(&self, map: &FieldMap, id: u32, index: u16) -> Option<String> {
+        utf16_at(self.field(map, id, index)?, 0).filter(|t| !t.is_empty())
+    }
+
+    /// Every spare field of a row that holds a value, other than flags.
+    fn custom_values(
+        &self,
+        map: &FieldMap,
+        id: u32,
+        index_of: fn(CustomField) -> Option<u16>,
+    ) -> Vec<(CustomField, CustomValue)> {
+        layout::custom::all()
+            .filter(|field| field.kind != CustomKind::Flag)
+            .filter_map(|field| {
+                let bytes = self.field(map, id, index_of(field)?)?;
+                Some((field, custom_value(field.kind, bytes)?))
+            })
+            .collect()
+    }
+}
+
+/// The two markers Project puts at the front of a spare field's value when it
+/// holds a reference into the field's lookup list rather than a value. Lookup
+/// lists are not read, so such a value is left out rather than misread.
+const LOOKUP_REFERENCES: [u16; 2] = [0x0701, 0x0401];
+
+/// A spare field's value from its bytes.
+fn custom_value(kind: CustomKind, bytes: &[u8]) -> Option<CustomValue> {
+    if u16_at(bytes, 0).is_some_and(|marker| LOOKUP_REFERENCES.contains(&marker)) {
+        return None;
+    }
+    let number = || f64_at(bytes, 0).filter(|v| v.is_finite());
+    Some(match kind {
+        CustomKind::Text => CustomValue::Text(utf16_at(bytes, 0).filter(|t| !t.is_empty())?),
+        CustomKind::Number => CustomValue::Number(number()?),
+        CustomKind::Cost => CustomValue::Cost(number()? / 100.0),
+        CustomKind::Duration => CustomValue::Duration(i32_at(bytes, 0)? as i64 / 10),
+        CustomKind::Date | CustomKind::Start | CustomKind::Finish => {
+            CustomValue::Date(read_datetime(bytes)?)
+        }
+        // Flags are bits in the metadata, never values.
+        CustomKind::Flag => return None,
+    })
+}
+
+/// A hyperlink's three texts.
+///
+/// The value opens with twelve bytes, and each text is preceded by twelve
+/// more, none of which are needed to read it. This is the layout MPXJ
+/// documents; what those bytes mean is not known, which is why hyperlinks are
+/// read and never written.
+fn read_hyperlink(bytes: &[u8]) -> Option<Hyperlink> {
+    let mut at = 12;
+    let mut next = || {
+        at += 12;
+        let text = utf16_at(bytes, at)?;
+        at += (text.encode_utf16().count() + 1) * 2;
+        Some(text)
+    };
+    let text = next()?;
+    let address = next().unwrap_or_default();
+    let sub_address = next().unwrap_or_default();
+    let link = Hyperlink { text, address, sub_address };
+    (link != Hyperlink::default()).then_some(link)
+}
+
+/// A count of units: a float where 10000 is one unit when the map says the
+/// field is eight bytes wide, as Project writes it, otherwise a whole
+/// percentage.
+fn units(map: &FieldMap, index: u16, bytes: &[u8]) -> Option<f64> {
+    if map.width(index) == Some(8) {
+        f64_at(bytes, 0).map(|v| v / 10_000.0)
+    } else {
+        i32_at(bytes, 0).map(|v| v as f64 / 100.0)
+    }
+}
+
+/// A field of the first fixed block, read from a given row rather than looked
+/// up by identifier.
+fn row_field<'a>(map: &FieldMap, row: &'a FixedRow, index: u16) -> Option<&'a [u8]> {
+    match map.location(index)? {
+        Location::Fixed { block: 0, offset } => row.data.get(offset..),
+        _ => None,
     }
 }
 
@@ -253,6 +362,7 @@ pub fn read_plan<F: Read + Seek>(container: &mut Container<F>) -> Result<Plan, M
         );
     }
     plan.tasks = read_tasks(&tasks, &map);
+    apply_task_flags(container, &mut plan.tasks);
 
     // Dependencies live in their own table, keyed by task identifier.
     if container.has(DEPENDENCIES) {
@@ -265,11 +375,26 @@ pub fn read_plan<F: Read + Seek>(container: &mut Container<F>) -> Result<Plan, M
         }
     }
 
+    if container.has(CALENDARS) {
+        match read_calendars(container) {
+            Ok(calendars) => plan.calendars = calendars,
+            Err(e) => plan.warnings.push(format!("Calendars could not be read: {e}")),
+        }
+    }
+
     if container.has(RESOURCES) {
         match read_table(container, RESOURCES) {
             Ok(table) => {
                 let map = FieldMap::parse(&project_props, &RESOURCE_MAP_KEYS, RESOURCE_BASE);
                 plan.resources = read_resources(&table, &map);
+                apply_resource_flags(container, &mut plan.resources);
+                for resource in &mut plan.resources {
+                    resource.calendar_uid = plan
+                        .calendars
+                        .iter()
+                        .find(|c| c.resource_uid == Some(resource.uid))
+                        .map(|c| c.uid);
+                }
             }
             Err(e) => plan.warnings.push(format!("Resources could not be read: {e}")),
         }
@@ -290,10 +415,29 @@ pub fn read_plan<F: Read + Seek>(container: &mut Container<F>) -> Result<Plan, M
 
 // ------------------------------------------------------------- properties
 
-fn read_properties(_props: &Props) -> Properties {
-    // The plan's own title and working-time settings have not been located
-    // reliably yet, so they are left for the caller to default.
-    Properties::default()
+/// The plan's own settings, from the project properties.
+///
+/// Text is UTF-16 with a terminator, dates are the same timestamps the tables
+/// use, and the working time settings are whole minutes.
+fn read_properties(props: &Props) -> Properties {
+    let text = |key: u32| {
+        props
+            .bytes(key)
+            .and_then(|bytes| utf16_at(bytes, 0))
+            .filter(|t| !t.is_empty())
+    };
+    let date = |key: u32| props.bytes(key).and_then(read_datetime);
+    let minutes = |key: u32| props.int(key).filter(|v| *v > 0).map(i64::from);
+    Properties {
+        title: text(prop::TITLE),
+        author: text(prop::AUTHOR),
+        company: text(prop::COMPANY),
+        start: date(prop::START),
+        finish: date(prop::FINISH),
+        minutes_per_day: minutes(prop::MINUTES_PER_DAY),
+        minutes_per_week: minutes(prop::MINUTES_PER_WEEK),
+        calendar_name: text(prop::CALENDAR_NAME),
+    }
 }
 
 // ------------------------------------------------------------------ tasks
@@ -313,9 +457,9 @@ mod task_field {
     pub const DEADLINE: u16 = 437;
 }
 
-/// Names turn up under either of two variable-data keys depending on the row,
-/// so both are tried.
-const VAR_NAME: [u16; 2] = [6, 1380];
+/// A task's name is kept under key 14. Key 6 is where the name turns up when
+/// the variable index is read in its older, shifted layout.
+const VAR_NAME: [u16; 2] = [layout::task::NAME, 6];
 
 fn read_tasks(table: &Table, map: &FieldMap) -> Vec<Task> {
     table.fixed[0]
@@ -336,7 +480,7 @@ fn read_tasks(table: &Table, map: &FieldMap) -> Vec<Task> {
                 .map(|raw| (raw as i64 / 10).max(0));
 
             let name = VAR_NAME.iter().find_map(|key| table.vars.text(uid, *key));
-            let notes = table.vars.text(uid, task_field::NOTES);
+            let notes = table.vars.bytes(uid, task_field::NOTES).and_then(notes_text);
 
             let constraint = table
                 .u16_field(map, uid, task_field::CONSTRAINT_TYPE)
@@ -362,9 +506,164 @@ fn read_tasks(table: &Table, map: &FieldMap) -> Vec<Task> {
                 constraint_date: table.date_field(map, uid, task_field::CONSTRAINT_DATE),
                 deadline: table.date_field(map, uid, task_field::DEADLINE),
                 predecessors: Vec::new(),
+                is_manual: false,
+                is_inactive: false,
+                is_marked: false,
+                is_rollup: false,
+                hide_bar: false,
+                work_minutes: table.work_field(map, uid, layout::task::WORK.0),
+                actual_work_minutes: table.work_field(map, uid, layout::task::ACTUAL_WORK.0),
+                cost: table.money_field(map, uid, layout::task::COST.0),
+                actual_cost: table.money_field(map, uid, layout::task::ACTUAL_COST.0),
+                fixed_cost: table.money_field(map, uid, layout::task::FIXED_COST.0),
+                fixed_cost_accrual: table
+                    .u16_field(map, uid, layout::task::FIXED_COST_ACCRUAL.0)
+                    .and_then(Accrual::from_code),
+                actual_start: table.date_field(map, uid, layout::task::ACTUAL_START.0),
+                actual_finish: table.date_field(map, uid, layout::task::ACTUAL_FINISH.0),
+                created: table.date_field(map, uid, layout::task::CREATED.0),
+                contact: table.text_field(map, uid, layout::task::CONTACT),
+                hyperlink: table
+                    .vars
+                    .bytes(uid, layout::task::HYPERLINK)
+                    .and_then(read_hyperlink),
+                baselines: read_baselines(table, map, uid),
+                custom: table.custom_values(map, uid, layout::custom::task),
             }
         })
         .collect()
+}
+
+/// A task's eleven baselines, each left empty when nothing of it was saved.
+fn read_baselines(table: &Table, map: &FieldMap, uid: u32) -> [Option<Baseline>; BASELINE_COUNT] {
+    std::array::from_fn(|slot| {
+        let fields = layout::task::baseline(slot)?;
+        let baseline = Baseline {
+            start: table.date_field(map, uid, fields.start),
+            finish: table.date_field(map, uid, fields.finish),
+            duration_minutes: table.span_field(map, uid, fields.duration),
+            work_minutes: table.work_field(map, uid, fields.work),
+            cost: table.money_field(map, uid, fields.cost),
+        };
+        // Project writes zeros into the baseline fields of a task that was
+        // never baselined, so a baseline counts only when it has a date or a
+        // figure other than zero.
+        let saved = baseline.start.is_some()
+            || baseline.finish.is_some()
+            || baseline.duration_minutes.is_some_and(|v| v != 0)
+            || baseline.work_minutes.is_some_and(|v| v != 0)
+            || baseline.cost.is_some_and(|v| v != 0.0);
+        saved.then_some(baseline)
+    })
+}
+
+/// Notes, which Project keeps as RTF and older files as plain text.
+fn notes_text(bytes: &[u8]) -> Option<String> {
+    let text = if crate::rtf::is_rtf(bytes) {
+        crate::rtf::decode(bytes)
+    } else {
+        utf16_at(bytes, 0)?
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Set the yes or no fields kept as bits in each task's metadata items.
+///
+/// Whether a task is a summary or a milestone sits in its `FixedMeta` item,
+/// whether it is scheduled by hand in its `Fixed2Meta` item. The items are
+/// matched to tasks through the identifier in the record each one points at.
+/// A file whose items are too narrow to hold the bits keeps what was worked
+/// out from the fields.
+fn apply_task_flags<F: Read + Seek>(container: &mut Container<F>, tasks: &mut [Task]) {
+    use layout::task::{
+        custom_flag, ACTIVE_FLAG, HIDE_BAR_FLAG, MANUAL_FLAG, MARKED_FLAG, MILESTONE_FLAG,
+        ROLLUP_FLAG, SUMMARY_FLAG,
+    };
+
+    let path = |name: &str| format!("{TASKS}/{name}");
+    let (Ok(meta), Ok(data)) = (
+        container.stream(&path("FixedMeta")),
+        container.stream(&path("FixedData")),
+    ) else {
+        return;
+    };
+    let meta2 = container.stream(&path("Fixed2Meta")).unwrap_or_default();
+    let items = FixedMeta::items(&meta);
+    let items2 = FixedMeta::items(&meta2);
+    let bit = |item: &[u8], (byte, shift): (usize, u8)| item.get(byte).map(|b| (b >> shift) & 1 == 1);
+
+    // Project sets the active bit on every task that is active. Files written
+    // by earlier releases of this crate never set it at all, and reading
+    // those as a plan of nothing but inactive tasks would be wrong, so the
+    // bit only counts when at least one row carries it.
+    let actives_marked = items2.iter().any(|item| bit(item, ACTIVE_FLAG) == Some(true));
+
+    for (index, item) in items.iter().enumerate() {
+        if u16_at(item, 0) != Some(0) || item.len() <= SUMMARY_FLAG.0 {
+            continue;
+        }
+        let Some(uid) = u32_at(item, 4).and_then(|offset| u32_at(&data, offset as usize + 4))
+        else {
+            continue;
+        };
+        let Some(task) = tasks.iter_mut().find(|t| t.uid == uid) else {
+            continue;
+        };
+        task.is_summary = bit(item, SUMMARY_FLAG).unwrap_or(false);
+        task.is_milestone = bit(item, MILESTONE_FLAG).unwrap_or(task.is_milestone);
+        task.is_marked = bit(item, MARKED_FLAG).unwrap_or(false);
+        task.is_rollup = bit(item, ROLLUP_FLAG).unwrap_or(false);
+        task.hide_bar = bit(item, HIDE_BAR_FLAG).unwrap_or(false);
+        for number in 1..=CustomKind::Flag.count() {
+            if let Some(true) = custom_flag(number).and_then(|at| bit(item, at)) {
+                task.custom
+                    .push((CustomField { kind: CustomKind::Flag, number }, CustomValue::Flag(true)));
+            }
+        }
+        let item2 = items2.get(index);
+        task.is_manual = item2.and_then(|item2| bit(item2, MANUAL_FLAG)).unwrap_or(false);
+        task.is_inactive =
+            actives_marked && item2.and_then(|item2| bit(item2, ACTIVE_FLAG)) == Some(false);
+    }
+}
+
+// -------------------------------------------------------------- calendars
+
+/// Read the calendar table.
+///
+/// A record is three identifiers: the base calendar it derives from, the
+/// resource it belongs to, and its own, with -1 for "none". Its name and
+/// working time are in the variable data. The records cannot go through
+/// `FixedData`, which reads a row's position from its first word, because here
+/// that word is the base calendar and is -1 for every base calendar.
+fn read_calendars<F: Read + Seek>(container: &mut Container<F>) -> Result<Vec<Calendar>, MppError> {
+    use layout::calendar::{BASE_UID, DATA, NAME, RESOURCE_UID, UID};
+
+    let path = |name: &str| format!("{CALENDARS}/{name}");
+    let meta = container.stream(&path("FixedMeta"))?;
+    let data = container.stream(&path("FixedData"))?;
+    let var_meta = VarMeta::parse(&container.stream(&path("VarMeta"))?);
+    let vars = VarData::parse(&var_meta, &container.stream(&path("Var2Data"))?);
+    let reference = |value: i32| u32::try_from(value).ok();
+
+    Ok(FixedMeta::items(&meta)
+        .iter()
+        .filter(|item| u16_at(item, 0) == Some(0))
+        .filter_map(|item| {
+            let record = data.get(u32_at(item, 4)? as usize..)?;
+            let uid = u32_at(record, UID.1)?;
+            let time = crate::calendar_data::decode(vars.bytes(uid, DATA).unwrap_or_default());
+            Some(Calendar {
+                uid,
+                name: vars.text(uid, NAME),
+                base_uid: reference(i32_at(record, BASE_UID.1)?),
+                resource_uid: reference(i32_at(record, RESOURCE_UID.1)?),
+                days: time.days,
+                exceptions: time.exceptions,
+                work_weeks: time.work_weeks,
+            })
+        })
+        .collect())
 }
 
 // ----------------------------------------------------------- dependencies
@@ -418,64 +717,116 @@ fn attach_dependencies(tasks: &mut [Task], table: &Table, version: u32) {
 // -------------------------------------------------------------- resources
 
 fn read_resources(table: &Table, map: &FieldMap) -> Vec<Resource> {
-    /// Field indices a resource's text is stored under.
-    ///
-    /// The low index holds the initials, not the name, and every resource has
-    /// initials whether or not it has been named. Reading it as the name is
-    /// the reason a resource list can come back as a column of single letters.
-    const VAR_NAME: [u16; 2] = [739, 1];
-    const INITIALS: u16 = 1;
-    const GROUP: u16 = 3;
+    use layout::resource::{
+        ACCRUE_AT, ACTUAL_COST, COST, COST_PER_USE, GROUP, HYPERLINK, INITIALS, MATERIAL_LABEL,
+        MAX_UNITS, NAME, OVERTIME_RATE, STANDARD_RATE,
+    };
 
     table.fixed[0]
         .rows
         .iter()
         // Deleted resources linger the same way deleted tasks do.
         .filter(|row| row.flag == 0)
-        .map(|row| {
-            let name = VAR_NAME.iter().find_map(|key| {
-                table
-                    .field(map, row.id, *key)
-                    .and_then(|bytes| utf16_at(bytes, 0))
-                    .filter(|text: &String| !text.is_empty())
-                    .or_else(|| table.vars.text(row.id, *key))
-            });
-            Resource {
-                uid: row.id,
-                name,
-                initials: table.vars.text(row.id, INITIALS),
-                group: table.vars.text(row.id, GROUP),
-                standard_rate: None,
-            }
+        .map(|row| Resource {
+            uid: row.id,
+            name: table.vars.text(row.id, NAME),
+            initials: table.vars.text(row.id, INITIALS),
+            group: table.vars.text(row.id, GROUP),
+            standard_rate: table.f64_field(map, row.id, STANDARD_RATE.0),
+            max_units: table
+                .units_field(map, row.id, MAX_UNITS.0)
+                .filter(|v| *v > 0.0),
+            calendar_uid: None,
+            overtime_rate: table.f64_field(map, row.id, OVERTIME_RATE.0),
+            cost_per_use: table.money_field(map, row.id, COST_PER_USE.0),
+            accrue_at: table.u16_field(map, row.id, ACCRUE_AT.0).and_then(Accrual::from_code),
+            cost: table.money_field(map, row.id, COST.0),
+            actual_cost: table.money_field(map, row.id, ACTUAL_COST.0),
+            material_label: table.text_field(map, row.id, MATERIAL_LABEL),
+            is_generic: false,
+            hyperlink: table.vars.bytes(row.id, HYPERLINK).and_then(read_hyperlink),
+            custom: table.custom_values(map, row.id, layout::custom::resource),
         })
         .filter(|r| r.name.is_some())
         .collect()
 }
 
+/// Set the generic flag, kept as a bit in each resource's `Fixed2Meta` item
+/// and matched to its resource the same way a task's flags are.
+fn apply_resource_flags<F: Read + Seek>(container: &mut Container<F>, resources: &mut [Resource]) {
+    use layout::resource::GENERIC_FLAG;
+
+    let path = |name: &str| format!("{RESOURCES}/{name}");
+    let (Ok(meta2), Ok(data)) = (
+        container.stream(&path("Fixed2Meta")),
+        container.stream(&path("FixedData")),
+    ) else {
+        return;
+    };
+    let meta = container.stream(&path("FixedMeta")).unwrap_or_default();
+    let items = FixedMeta::items(&meta);
+    for (index, item2) in FixedMeta::items(&meta2).iter().enumerate() {
+        let Some(item) = items.get(index).filter(|item| u16_at(item, 0) == Some(0)) else {
+            continue;
+        };
+        let Some(uid) = u32_at(item, 4).and_then(|offset| u32_at(&data, offset as usize + 4))
+        else {
+            continue;
+        };
+        if let Some(resource) = resources.iter_mut().find(|r| r.uid == uid) {
+            resource.is_generic = item2
+                .get(GENERIC_FLAG.0)
+                .is_some_and(|b| (b >> GENERIC_FLAG.1) & 1 == 1);
+        }
+    }
+}
+
 // --------------------------------------------------------------- bookings
 
 fn read_bookings(table: &Table, map: &FieldMap) -> Vec<Booking> {
-    /// Field indices used by the assignment table.
-    const TASK_UID: u16 = 1;
-    const RESOURCE_UID: u16 = 2;
-    const UNITS: u16 = 7;
+    use layout::booking::{
+        ACTUAL_COST, ACTUAL_WORK, COST, NOTES, RATE_TABLE, RESOURCE_UID, TASK_UID, UID, UNITS,
+        WORK,
+    };
+    let f64_of = |row: &FixedRow, index: u16| {
+        row_field(map, row, index)
+            .and_then(|bytes| f64_at(bytes, 0))
+            .filter(|v| v.is_finite())
+    };
+    let work = |row: &FixedRow, index: u16| f64_of(row, index).map(|v| (v / 1000.0).round() as i64);
+    let money = |row: &FixedRow, index: u16| f64_of(row, index).map(|v| v / 100.0);
 
+    // An assignment record opens with its own identifier and then its task's,
+    // and it is the second word that `FixedData` keys rows by. Two assignments
+    // on one task share it, so each row is read from its own bytes rather than
+    // looked up by that key.
     table.fixed[0]
         .rows
         .iter()
         // As do deleted assignments.
         .filter(|row| row.flag == 0)
         .filter_map(|row| {
-            let task_uid = table.i32_field(map, row.id, TASK_UID)? as u32;
-            let resource_uid = table.i32_field(map, row.id, RESOURCE_UID)? as u32;
+            let task_uid = i32_at(row_field(map, row, TASK_UID.0)?, 0)? as u32;
+            let resource_uid = i32_at(row_field(map, row, RESOURCE_UID.0)?, 0)? as u32;
+            // The variable data is keyed by the assignment's own identifier.
+            let uid = row_field(map, row, UID.0).and_then(|bytes| u32_at(bytes, 0));
+            let notes = uid
+                .and_then(|uid| table.vars.bytes(uid, NOTES))
+                .and_then(notes_text);
             Some(Booking {
                 task_uid,
                 resource_uid,
-                // Units are held as a percentage.
-                units: table
-                    .i32_field(map, row.id, UNITS)
-                    .map(|v| v as f64 / 100.0)
+                units: row_field(map, row, UNITS.0)
+                    .and_then(|bytes| units(map, UNITS.0, bytes))
                     .filter(|v| *v > 0.0),
+                work_minutes: work(row, WORK.0),
+                actual_work_minutes: work(row, ACTUAL_WORK.0),
+                cost: money(row, COST.0),
+                actual_cost: money(row, ACTUAL_COST.0),
+                rate_table: row_field(map, row, RATE_TABLE.0)
+                    .and_then(|bytes| u16_at(bytes, 0))
+                    .filter(|table| *table < 5),
+                notes,
             })
         })
         .collect()
@@ -484,7 +835,6 @@ fn read_bookings(table: &Table, map: &FieldMap) -> Vec<Booking> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocks::FixedRow;
 
     /// A timestamp as Project writes it: tenths of a minute, then days.
     fn stamp(tenths: u16, days: u16) -> Vec<u8> {

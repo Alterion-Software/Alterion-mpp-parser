@@ -14,7 +14,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024-orange?style=flat&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Status](https://img.shields.io/badge/status-pre--release-yellow)](#status)
 
-_A reader for Microsoft Project `.mpp` files, written from the on-disk format. No Project install, no COM, no Java._
+_A reader and writer for Microsoft Project `.mpp` files, written from the on-disk format. No Project install, no COM, no Java._
 
 </div>
 
@@ -30,12 +30,20 @@ let plan = alterion_mpp_parser::read("refit.mpp")?;
 for task in plan.ordered_tasks() {
     println!("{:?} {:?}", task.id, task.name);
 }
+alterion_mpp_parser::write(&plan, "refit-copy.mpp")?;
+let bytes = alterion_mpp_parser::to_bytes(&plan)?;
 ```
 
+- **Project properties**: title, author, company, start and finish, minutes
+  per day and per week, and the name of the project calendar.
+- **Calendars**: base calendars, resource calendars, the working week,
+  exceptions and work weeks.
 - **Tasks** with outline level, names, notes, start and finish, durations,
-  percent complete, constraints and deadlines.
+  percent complete, constraints, deadlines, and the summary, milestone and
+  manual scheduling flags.
 - **Dependencies** with their kind (FS, SS, FF, SF) and lag.
-- **Resources** and **assignments**.
+- **Resources** (name, initials, group, maximum units, calendar) and
+  **assignments** (task, resource, units).
 - **MPP14** (Project 2010 and later). Earlier generations are recognised and
   named so a caller can suggest exporting XML instead.
 
@@ -80,7 +88,7 @@ single-byte XOR taken from the root properties; files needing a password to
 Validated against a real plan written by Project 2016: 242 tasks, 287
 dependencies, 7 resources and 181 assignments, with task order, identifiers,
 names, outline levels, durations, start and finish dates all internally
-consistent. 33 unit tests cover the container, the block layouts, the properties
+consistent. Unit tests cover the container, the block layouts, the properties
 table, the field map, the timestamp encoding and the delete flags.
 
 Every parser degrades to "no value" rather than panicking on input it does not
@@ -98,14 +106,52 @@ produce junk rows if you ignore them:
   for resources and 10 for dependencies, so the width is derived from the record
   count the header declares rather than assumed.
 
+Version 0.2 corrected three things the reader got wrong on real files: the
+variable data index is a 24 byte header followed by (row, offset, key)
+entries, not a 32 byte header with the key first, which had every text value
+labelled with the key before it; two assignments on the same task were read
+as the same record; and the root properties are `Props14`, not `Props114`, so
+password protection was never detected. Notes are RTF and are now returned as
+plain text.
+
+---
+
+## Writing
+
+`write` and `to_bytes` produce an MPP14 file laid out the way Project 2016
+lays one out. What has been checked, and how:
+
+| Part | Checked against |
+| ---- | --------------- |
+| Storage and stream tree under `/   114`, root streams, compound file version | Identical to the reference file, views aside |
+| Record widths and metadata item widths of every table | The reference file |
+| Every field map entry written: offset, location, kind, size | The reference file, entry by entry |
+| Project property keys written | Each one exists in the reference file |
+| Summary and milestone flags | Bits that agree with every row of the reference file |
+| Everything written, read back | This crate's reader only, in `tests/roundtrip.rs` |
+
+**Not verified against Microsoft Project at all.** Nothing here can run
+Project, so whether Project 2016 or later opens these files is untested. In
+particular:
+
+* **Views are not written.** Project keeps views, tables, filters and groups
+  under `/   214`. A file without them may open with Project's defaults or
+  may be refused; this is the largest unknown.
+* **The calendar data layout is inferred.** The reference file holds only a
+  calendar left at Project's defaults. The layout used for explicit hours,
+  exceptions and work weeks is this crate's own extension of that shape (see
+  `src/calendar_data.rs`) and may not be what Project expects.
+* **Manual scheduling** is written to a bit chosen because the reference file
+  leaves it clear, not because Project is known to read it there.
+* **Only the fields listed above are written.** Costs, rates, baselines,
+  work and actuals, custom fields, outline codes and the field map entries
+  for everything else are left out. Fields that share a record are zero or
+  "no date".
+* **Summary text is code page 1252.** Title, author and company are also kept
+  in full in the project properties.
+
 Not yet done:
 
-* **Project properties.** Title, author and the working-time settings have not
-  been located in the properties table, so callers should supply their own.
-* **Calendars.** Working time and exceptions are not read; the caller's own
-  calendar is used.
-* **Writing.** This reads only. Writing a `.mpp` needs complete knowledge of
-  every offset table, and partial knowledge is enough to read but not to write.
 * **Older generations.** Only MPP14 is read. MPP9 and MPP12 are recognised and
   named so a caller can suggest exporting XML instead.
 * **Password-protected files.** Detected and reported, not opened.
@@ -113,6 +159,7 @@ Not yet done:
 Only one real file has been tested against so far, so files from Project 2010
 and 2013 in particular may still hold surprises. Contributions of test files
 are welcome.
+
 ---
 
 ## Contributing

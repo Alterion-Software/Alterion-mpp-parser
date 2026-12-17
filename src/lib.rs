@@ -1,4 +1,4 @@
-//! A reader for Microsoft Project's `.mpp` files.
+//! A reader and writer for Microsoft Project's `.mpp` files.
 //!
 //! The outer container is an OLE Compound File, which is documented and handled
 //! by the `cfb` crate. Everything inside it is Microsoft's own layout, worked
@@ -7,23 +7,33 @@
 //!
 //! Only MPP14 (Project 2010 and later) is read. Earlier generations are
 //! recognised and reported by name, so the caller can tell the user what to do
-//! rather than failing vaguely.
+//! rather than failing vaguely. Writing produces MPP14 too; see [`write`] for
+//! what it covers.
 //!
 //! ```no_run
 //! let plan = alterion_mpp_parser::read("plan.mpp")?;
 //! for task in plan.ordered_tasks() {
 //!     println!("{:?}", task.name);
 //! }
+//! alterion_mpp_parser::write(&plan, "copy.mpp")?;
 //! # Ok::<(), alterion_mpp_parser::MppError>(())
 //! ```
 
 pub mod blocks;
+mod calendar_data;
 pub mod container;
+mod layout;
 pub mod model;
 pub mod reader;
+mod rtf;
+mod writer;
 
 pub use container::Generation;
-pub use model::{Booking, Constraint, LinkKind, Plan, Predecessor, Properties, Resource, Task};
+pub use model::{
+    Accrual, Baseline, Booking, Calendar, CalendarDay, CalendarException, Constraint,
+    CustomField, CustomKind, CustomValue, Hyperlink, LinkKind, Plan, Predecessor, Properties,
+    Resource, Shift, Task, WorkWeek, BASELINE_COUNT,
+};
 
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -90,4 +100,24 @@ pub fn read_from<F: Read + Seek>(source: F) -> Result<Plan, MppError> {
 /// Read a plan already in memory.
 pub fn read_bytes(bytes: &[u8]) -> Result<Plan, MppError> {
     read_from(std::io::Cursor::new(bytes.to_vec()))
+}
+
+/// Write a plan to a path as an MPP14 file.
+///
+/// The file has the storages, streams, record widths, field offsets and field
+/// maps of a file written by Project 2016, filled with what [`Plan`] carries:
+/// project properties, calendars, tasks, links, resources and assignments,
+/// with their work, costs, rates, baselines and spare fields. Views and other
+/// display settings are not written, nor are hyperlinks, whose layout is only
+/// known well enough to read, nor anything the model does not hold. The whole file is built before anything is written,
+/// so a plan that cannot be stored leaves no partial file behind.
+pub fn write(plan: &Plan, path: impl AsRef<Path>) -> Result<(), MppError> {
+    let bytes = to_bytes(plan)?;
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+/// Build an MPP14 file in memory. See [`write`].
+pub fn to_bytes(plan: &Plan) -> Result<Vec<u8>, MppError> {
+    writer::to_bytes(plan)
 }

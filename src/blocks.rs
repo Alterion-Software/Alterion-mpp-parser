@@ -243,6 +243,24 @@ pub struct FixedMeta {
 impl FixedMeta {
     /// Bytes before the first item.
     const HEADER: usize = 16;
+
+    /// Every item of a metadata stream whole, in order.
+    ///
+    /// Beyond the flag word and the offset, an item carries a row's yes or no
+    /// fields packed as single bits, such as whether a task is a summary.
+    pub fn items(data: &[u8]) -> Vec<&[u8]> {
+        let record_count = u32_at(data, 8).unwrap_or(0) as usize;
+        if data.len() < Self::HEADER || record_count == 0 {
+            return Vec::new();
+        }
+        let item = (data.len() - Self::HEADER) / record_count;
+        if item == 0 {
+            return Vec::new();
+        }
+        (0..record_count)
+            .map(|index| &data[Self::HEADER + index * item..Self::HEADER + (index + 1) * item])
+            .collect()
+    }
     /// Where a record's position sits within an item.
     const ITEM_OFFSET: usize = 4;
 
@@ -302,10 +320,16 @@ pub struct VarEntry {
 
 /// The index into `Var2Data`.
 ///
-/// After a thirty-two byte header the stream is a flat run of twelve byte
-/// entries. Each is a field key, the row it belongs to, and where the value
-/// sits in `Var2Data`. The key's upper half is a constant table marker, so only
-/// its lower half identifies the field.
+/// Project writes a twenty-four byte header whose third word counts the
+/// entries, then one twelve byte entry per value: the row it belongs to, where
+/// it sits in `Var2Data`, and its field key. The key's upper half is a constant
+/// table marker, so only its lower half identifies the field.
+///
+/// Earlier versions of this reader took the header to be thirty-two bytes and
+/// each entry to open with its key. Read that way, every value is labelled
+/// with the key of the entry before it, which is why the field keys this crate
+/// used to look names up under were one place out. A stream whose declared
+/// count does not account for its length exactly is still read the old way.
 #[derive(Debug, Default, Clone)]
 pub struct VarMeta {
     pub entries: Vec<VarEntry>,
@@ -313,9 +337,25 @@ pub struct VarMeta {
 
 impl VarMeta {
     const HEADER: usize = 32;
+    const INDEXED_HEADER: usize = 24;
     const ITEM: usize = 12;
 
     pub fn parse(data: &[u8]) -> Self {
+        let declared = u32_at(data, 8).unwrap_or(0) as usize;
+        if declared > 0 && data.len() == Self::INDEXED_HEADER + declared * Self::ITEM {
+            let entries = (0..declared)
+                .filter_map(|index| {
+                    let at = Self::INDEXED_HEADER + index * Self::ITEM;
+                    Some(VarEntry {
+                        id: u32_at(data, at)?,
+                        offset: u32_at(data, at + 4)?,
+                        field: (u32_at(data, at + 8)? & 0xFFFF) as u16,
+                    })
+                })
+                .collect();
+            return VarMeta { entries };
+        }
+
         if data.len() <= Self::HEADER {
             return VarMeta::default();
         }
@@ -604,6 +644,39 @@ mod tests {
         let values = VarData::parse(&meta, &data);
         assert_eq!(values.text(5, 1).as_deref(), Some("Hi"));
         assert!(values.text(9, 1).is_none());
+    }
+
+    #[test]
+    fn var_meta_in_the_layout_project_writes_is_read_row_first() {
+        // Twenty-four bytes of header declaring two entries, then each entry
+        // as row, offset, key.
+        let mut meta_stream = vec![0u8; 24];
+        meta_stream[0..4].copy_from_slice(&le32(0xFADF_ADBA));
+        meta_stream[8..12].copy_from_slice(&le32(2));
+        for (row, offset, key) in [(7u32, 0u32, 0x0B40_000Eu32), (7, 12, 0x0B40_000F)] {
+            meta_stream.extend_from_slice(&le32(row));
+            meta_stream.extend_from_slice(&le32(offset));
+            meta_stream.extend_from_slice(&le32(key));
+        }
+
+        let meta = VarMeta::parse(&meta_stream);
+        assert_eq!(meta.entries.len(), 2);
+        assert_eq!(meta.entries[0].id, 7);
+        assert_eq!(meta.entries[0].field, 14);
+        assert_eq!(meta.entries[1].offset, 12);
+        assert_eq!(meta.entries[1].field, 15);
+    }
+
+    #[test]
+    fn metadata_items_are_returned_whole() {
+        let mut data = vec![0u8; 16];
+        data[8..12].copy_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        data.extend_from_slice(&[11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+        let items = FixedMeta::items(&data);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1][0], 11);
+        assert_eq!(items[1].len(), 10);
     }
 
     #[test]

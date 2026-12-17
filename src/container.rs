@@ -21,7 +21,7 @@ use std::io::{Read, Seek};
 use crate::MppError;
 
 /// Storage holding project data, per file generation.
-const ROOT_MPP14: &str = "/   114";
+const ROOT_MPP14: &str = crate::layout::ROOT;
 
 /// Keys in the root properties table.
 const KEY_PASSWORD_FLAG: u32 = 893_386_752;
@@ -125,8 +125,14 @@ impl<F: Read + Seek> Container<F> {
     /// Read the root properties to find out whether the file is protected, and
     /// with which obfuscation byte.
     fn read_protection(&mut self) -> Result<u8, MppError> {
-        let name = format!("/Props{}", self.root.trim_start_matches(['/', ' ']));
-        let Ok(bytes) = self.raw_stream(&name) else {
+        // Project 2016 names the stream `Props14`. Earlier versions of this
+        // reader looked for `Props114`, after the storage, so that name is
+        // still accepted.
+        let legacy = format!("/Props{}", self.root.trim_start_matches(['/', ' ']));
+        let Some(bytes) = [crate::layout::ROOT_PROPS, legacy.as_str()]
+            .iter()
+            .find_map(|name| self.raw_stream(name).ok())
+        else {
             // No properties stream at all means nothing is obfuscated.
             return Ok(0);
         };
